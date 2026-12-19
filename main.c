@@ -1133,6 +1133,8 @@ int main(int argc, char* argv[]){
                app.config_options.ui_bg_color = CE_COLOR_WHITE;
                app.config_options.message_fg_color = CE_COLOR_BLUE;
                app.config_options.message_bg_color = CE_COLOR_WHITE;
+               app.config_options.gui_window_width = 1920;
+               app.config_options.gui_window_height = 1080;
 
                app.syntax_defs = syntax_defs;
           }
@@ -1298,8 +1300,8 @@ int main(int argc, char* argv[]){
           SDL_StartTextInput();
 
           gui.application_name = "ce";
-          gui.window_width = 1920;
-          gui.window_height = 1080;
+          gui.window_width = app.config_options.gui_window_width;
+          gui.window_height = app.config_options.gui_window_height;
           ce_log("Create window: %s %d, %d\n", gui.application_name, gui.window_width, gui.window_height);
 
           gui.window = SDL_CreateWindow(gui.application_name,
@@ -1525,6 +1527,8 @@ int main(int argc, char* argv[]){
           int64_t key_len = 0;
           int key = KEY_INVALID;
           int keydown_key = KEY_INVALID;
+          bool shell_command_buffer_in_view_and_updated = true; // force draw on first iteration
+          CePoint_t latest_shell_command_buffer_end = {0, 0};
           SDL_Event event;
           memset(&event, 0, sizeof(event));
           while(SDL_PollEvent(&event)){
@@ -1736,6 +1740,12 @@ int main(int argc, char* argv[]){
                          shell_command_layout->view.cursor.x = 0;
                          ce_view_follow_cursor(&shell_command_layout->view, 1, 1, app.config_options.tab_width);
                     }
+
+                    if(latest_shell_command_buffer_end.x != end_of_buffer.x ||
+                       latest_shell_command_buffer_end.y != end_of_buffer.y) {
+                        latest_shell_command_buffer_end = end_of_buffer;
+                        shell_command_buffer_in_view_and_updated = true;
+                    }
                }
 
                if(ls_clangd){
@@ -1756,8 +1766,11 @@ int main(int argc, char* argv[]){
  #if defined(DISPLAY_TERMINAL)
           ce_draw_term(&app);
  #elif defined(DISPLAY_GUI)
-          ce_draw_gui(&app, &gui);
-          SDL_Delay(0);
+          if (key != KEY_INVALID || shell_command_buffer_in_view_and_updated) {
+              ce_draw_gui(&app, &gui);
+              shell_command_buffer_in_view_and_updated = false;
+          }
+          SDL_Delay(1);
  #endif
      }
 

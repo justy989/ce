@@ -2,6 +2,7 @@
 mkdir build\windows
 pushd build\windows
 cl ^
+  /Zi ^
   /D_AMD64_ ^
   /DDISPLAY_GUI ^
   /DPLATFORM_WINDOWS ^

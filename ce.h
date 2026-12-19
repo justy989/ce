@@ -131,7 +131,7 @@ typedef struct CeBufferChangeNode_t{
 
 typedef struct{
      char** lines;
-     int64_t line_count;
+     volatile int64_t line_count;
 
      char* name;
 

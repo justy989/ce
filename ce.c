@@ -92,22 +92,45 @@ void ce_log(const char* fmt, ...){
      g_ce_log_buffer->status = CE_BUFFER_STATUS_READONLY;
 }
 
-// NOTE: we expect that if we are downsizing, the lines that will be overwritten are freed prior to calling this func
-static bool buffer_realloc_lines(CeBuffer_t* buffer, int64_t new_line_count){
+// NOTE: we expect that if we are downsizing, the lines that will be overwritten are freed prior
+// to calling this func
+// Does not update buffer->line_count on purpose, to support multithreaded produce/consumer use
+// case of only updating once lines are populated.
+static char** buffer_realloc_lines(CeBuffer_t* buffer, int64_t new_line_count){
      // if we want to realloc 0 lines, clear everything
      if(new_line_count == 0){
           free(buffer->lines);
           buffer->lines = NULL;
           buffer->line_count = 0;
-          return true;
+          return NULL;
      }else if(new_line_count == buffer->line_count){
-          return true;
+          return buffer->lines;
      }
 
-     buffer->lines = realloc(buffer->lines, new_line_count * sizeof(buffer->lines[0]));
-     if(buffer->lines == NULL) return false;
-     buffer->line_count = new_line_count;
-     return true;
+     char** result = (char**)(malloc(new_line_count * sizeof(buffer->lines[0])));
+     for (int64_t i = 0; i < buffer->line_count; i++) {
+         result[i] = buffer->lines[i];
+     }
+     for (int64_t i = buffer->line_count; i < new_line_count; i++) {
+         result[i] = NULL;
+     }
+     return result;
+}
+
+static void buffer_replace_lines(CeBuffer_t* buffer, char** new_lines, int64_t new_line_count){
+     if (buffer->lines != new_lines) {
+          char** original_lines = buffer->lines;
+          // to support the multithreaded producer consumer case, we update line count before or
+          // after based on which is the smaller value.
+          if (buffer->line_count < new_line_count) {
+              buffer->lines = new_lines;
+              buffer->line_count = new_line_count;
+          } else {
+              buffer->line_count = new_line_count;
+              buffer->lines = new_lines;
+          }
+          free(original_lines);
+     }
 }
 
 bool ce_buffer_alloc(CeBuffer_t* buffer, int64_t line_count, const char* name){
@@ -717,31 +740,64 @@ CePoint_t ce_buffer_end_point(CeBuffer_t* buffer){
 bool ce_buffer_insert_string(CeBuffer_t* buffer, const char* string, CePoint_t point){
      if(buffer->status == CE_BUFFER_STATUS_READONLY) return false;
 
+     int64_t string_lines = ce_util_count_string_lines(string);
+
+     if (string_lines == 0) {
+         return true;
+     }
+
+     int64_t old_line_count = buffer->line_count;
+     int64_t shift_lines = string_lines - 1;
+
+     char** working_lines = buffer->lines;
+     int64_t working_line_count = buffer->line_count;
+
+     // Check if the insertion is at the end or in the middle of the buffer.
      if(!ce_buffer_point_is_valid(buffer, point)){
+          // If we're inserting into an empty buffer, allocate the number of lines for just the string.
           if(buffer->line_count == 0 && ce_points_equal(point, (CePoint_t){0, 0})){
-               int64_t line_count = ce_util_count_string_lines(string);
-               buffer_realloc_lines(buffer, line_count);
+               working_line_count = string_lines;
+               working_lines = buffer_realloc_lines(buffer, working_line_count);
+               if (working_lines == NULL) {
+                    return false;
+               }
           }else if(point.y == buffer->line_count && point.x == 0){
-               // allow inserting a string after a buffer by resizing
-               if(!buffer_realloc_lines(buffer, buffer->line_count + 1)) return false;
-               buffer->lines[point.y] = calloc(1, 1); // allocate an empty string
+               // allow inserting a string on a new line after a buffer by resizing based on the string size.
+               working_line_count = buffer->line_count + string_lines;
+               working_lines = buffer_realloc_lines(buffer, working_line_count);
+               if (working_lines == NULL) {
+                    return false;
+               }
+               working_lines[point.y] = calloc(1, 1); // allocate an empty string
           }else{
                return false;
           }
+     } else {
+         // allocate space to fit the buffer plus the new multiline string. Do not update the line
+         // count until after we've finished constructing the string for multithreaded producer/consumer
+         // use cases.
+         working_line_count += shift_lines;
+         working_lines = buffer_realloc_lines(buffer, working_line_count);
+         if(working_lines == NULL){
+              return false;
+         }
      }
 
-     int64_t string_lines = ce_util_count_string_lines(string);
-     if(string_lines == 0){
-          return true; // sure, yeah, we inserted that empty string
-     }else if(string_lines == 1){
-          char* line = buffer->lines[point.y];
+     // For a single line, just add it to the end of the current line.
+     if(string_lines == 1){
+          char* line = working_lines[point.y];
           size_t insert_len = strlen(string);
           size_t existing_len = strlen(line);
           size_t total_len = insert_len + existing_len;
 
           // re-alloc the new size
+          // TODO: This and the realloc below can possibly cause a crash if the old pointer is
+          // replaced in the multi threaded case.
           line = realloc(line, total_len + 1);
           if(!line) return false;
+          // null terminate immediately before overwriting the original null terminator, for the
+          // multi threaded case.
+          line[total_len] = 0;
 
           // figure out where to move from and to
           char* src = ce_utf8_iterate_to(line, point.x);
@@ -753,42 +809,36 @@ bool ce_buffer_insert_string(CeBuffer_t* buffer, const char* string, CePoint_t p
           memcpy(src, string, insert_len);
 
           // tidy up
-          line[total_len] = 0;
-          buffer->lines[point.y] = line;
+          working_lines[point.y] = line;
+          buffer_replace_lines(buffer, working_lines, working_line_count);
           buffer->status = CE_BUFFER_STATUS_MODIFIED;
           return true;
      }
 
-     int64_t shift_lines = string_lines - 1;
-     int64_t old_line_count = buffer->line_count;
-
-     // allocate space to fit the buffer plus the new multiline string
-     if(!buffer_realloc_lines(buffer, buffer->line_count + shift_lines)){
-          return false;
-     }
-
      // shift down all the line pointers
      int64_t first_new_line = point.y + 1;
-     char** src_line = buffer->lines + first_new_line;
+     char** src_line = working_lines + first_new_line;
      char** dst_line = src_line + shift_lines;
      size_t move_count = old_line_count - first_new_line;
      memmove(dst_line, src_line, move_count * sizeof(src_line));
 
      // save the last part of the first line to stick on the end of the multiline string
      char* end_string = NULL;
-     int64_t end_string_len = strlen(buffer->lines[point.y] + point.x);
-     if(end_string_len) end_string = strdup(buffer->lines[point.y] + point.x);
+     int64_t end_string_len = strlen(working_lines[point.y] + point.x);
+     if(end_string_len) end_string = strdup(working_lines[point.y] + point.x);
 
      // insert the first line of the string at the point specified
      const char* next_newline = strchr(string, CE_NEWLINE);
      assert(next_newline);
      size_t first_line_len = next_newline - string;
      size_t new_line_len = point.x + first_line_len;
-     buffer->lines[point.y] = realloc(buffer->lines[point.y], new_line_len + 1);
+     working_lines[point.y] = realloc(working_lines[point.y], new_line_len + 1);
+     // null terminate immediately before overwriting the original null terminator, for the multi
+     // threaded case.
+     working_lines[point.y][new_line_len] = 0;
      if(*string != CE_NEWLINE){ // if the first character is a newline, there is no first line of the string
-          memcpy(buffer->lines[point.y] + point.x, string, first_line_len);
+          memcpy(working_lines[point.y] + point.x, string, first_line_len);
      }
-     buffer->lines[point.y][new_line_len] = 0;
 
      // copy in each of the new lines
      string = next_newline + 1;
@@ -796,9 +846,9 @@ bool ce_buffer_insert_string(CeBuffer_t* buffer, const char* string, CePoint_t p
      int64_t next_line = point.y + 1;
      while(next_newline){
           new_line_len = next_newline - string;
-          buffer->lines[next_line] = calloc(1, new_line_len + 1);
-          memcpy(buffer->lines[next_line], string, new_line_len);
-          buffer->lines[next_line][new_line_len] = 0;
+          working_lines[next_line] = calloc(1, new_line_len + 1);
+          memcpy(working_lines[next_line], string, new_line_len);
+          working_lines[next_line][new_line_len] = 0;
           string = next_newline + 1;
           next_newline = strchr(string, CE_NEWLINE);
           next_line++;
@@ -807,16 +857,17 @@ bool ce_buffer_insert_string(CeBuffer_t* buffer, const char* string, CePoint_t p
      // copy in the last line
      new_line_len = strlen(string);
      int64_t last_line_len = new_line_len + end_string_len;
-     buffer->lines[next_line] = calloc(1, last_line_len + 1);
-     memcpy(buffer->lines[next_line], string, new_line_len);
+     working_lines[next_line] = calloc(1, last_line_len + 1);
+     memcpy(working_lines[next_line], string, new_line_len);
 
      // attach the end part of the line we inserted into at the end of the last line
      if(end_string){
-          memcpy(buffer->lines[next_line] + new_line_len, end_string, end_string_len);
+          memcpy(working_lines[next_line] + new_line_len, end_string, end_string_len);
           free(end_string);
      }
 
-     buffer->lines[next_line][last_line_len] = 0;
+     working_lines[next_line][last_line_len] = 0;
+     buffer_replace_lines(buffer, working_lines, working_line_count);
 
      buffer->status = CE_BUFFER_STATUS_MODIFIED;
      return true;
@@ -1326,8 +1377,8 @@ int64_t ce_utf8_strlen(const char* string){
           }else if((*string & 0xF8) == 0xF0){
                byte_count = 4;
           }else{
-               assert(!"unicode character claiming it has more than 4 bytes?!");
-               return -1;
+               // extended ascii
+               byte_count = 1;
           }
 
           // validate string doesn't early terminate
@@ -1356,8 +1407,8 @@ int64_t ce_utf8_strlen_between(const char* start, const char* end){
           }else if((*start & 0xF8) == 0xF0){
                byte_count = 4;
           }else{
-               assert(!"unicode character claiming it has more than 4 bytes?!");
-               return -1;
+               // extended ascii
+               byte_count = 1;
           }
 
           // validate string doesn't early terminate
@@ -1391,8 +1442,8 @@ char* ce_utf8_iterate_to(char* string, int64_t index){
           }else if((*string & 0xF8) == 0xF0){
                bytes = 4;
           }else{
-               assert(!"unicode character claiming it has more than 4 bytes?!");
-               return NULL;
+               // extended ascii
+               bytes = 1;
           }
 
           for(int64_t i = 0; i < bytes; ++i){
@@ -1420,8 +1471,8 @@ char* ce_utf8_iterate_to_include_end(char* string, int64_t index){
           }else if((*string & 0xF8) == 0xF0){
                bytes = 4;
           }else{
-               assert(!"unicode character claiming it has more than 4 bytes?!");
-               return NULL;
+               // extended ascii
+               bytes = 1;
           }
 
           index--;
@@ -1542,6 +1593,12 @@ bool ce_utf8_encode(CeRune_t u, char* string, int64_t string_len, int64_t* bytes
           string[2] = 0x80 | ((u >> 6) & 0x3F);
           // fourth byte: 10pqrstu
           string[3] = 0x80 | (u & 0x3F);
+     } else {
+         // extended ascii, leave as-is
+         if(string_len < 1) return false;
+         *bytes_written = 1;
+
+         string[0] = u;
      }
 
      return true;
@@ -1559,7 +1616,8 @@ int64_t ce_utf8_rune_len(CeRune_t u){
           return 4;
      }
 
-     return true;
+     // extended ascii
+     return 1;
 }
 
 int64_t ce_util_count_string_lines(const char* string){
