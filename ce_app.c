@@ -2092,14 +2092,14 @@ DWORD WINAPI run_shell_command_output_to_buffer(void* data){
           if(bytes_read <= 0){
               break;
           }else{
-               // Sanitize bytes for non-printable characters.
-               for(DWORD i = 0; i < bytes_read; i++){
-                   if((bytes[i] < 32 || bytes[i] > 126) && bytes[i] != '\n' && bytes[i] != '\r') bytes[i] = '?';
-               }
+               bytes[bytes_read] = 0;
 
                // Replace windows "\r\n" with just "\n\0" and write the line to the buffer.
                DWORD current_line_start = 0;
                for(DWORD i = 0; i < bytes_read; i++){
+                   // Sanitize bytes for non-printable characters.
+                   if((bytes[i] < 32 || bytes[i] > 126) && bytes[i] != '\n' && bytes[i] != '\r') bytes[i] = '?';
+
                    if (bytes[i] == '\r' &&
                        (i + 1) < bytes_read &&
                        bytes[i+1] == CE_NEWLINE) {
@@ -2114,7 +2114,6 @@ DWORD WINAPI run_shell_command_output_to_buffer(void* data){
                }
                // Write any leftover bytes
                if(current_line_start < bytes_read){
-                   bytes[bytes_read] = 0;
                    CePoint_t end = ce_buffer_advance_point(shell_command_data->buffer, ce_buffer_end_point(shell_command_data->buffer), 1);
                    ce_buffer_insert_string(shell_command_data->buffer,
                                            bytes + current_line_start,
@@ -2128,7 +2127,7 @@ DWORD WINAPI run_shell_command_output_to_buffer(void* data){
      }
 
      int exit_code = ce_subprocess_close(&subprocess);
-     snprintf(bytes, BUFSIZ, "pid %d exitted with code %d", subprocess.process.dwProcessId, exit_code);
+     snprintf(bytes, BUFSIZ, "pid %d exited with code %d", subprocess.process.dwProcessId, exit_code);
      CePoint_t end = ce_buffer_advance_point(shell_command_data->buffer, ce_buffer_end_point(shell_command_data->buffer), 1);
      ce_buffer_insert_string(shell_command_data->buffer, bytes, end);
      shell_command_data->buffer->status = CE_BUFFER_STATUS_READONLY;
